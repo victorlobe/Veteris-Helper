@@ -28,8 +28,8 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = VeterisHelper
 TWEAK_NAME += VeterisAuth
 
-AUTH_CORE ?= $(GIT_ROOT)/VeterisAuthCore
-AUTH_MBEDTLS ?= $(GIT_ROOT)/VeterisApp/deps/mbedtls
+AUTH_CORE ?= $(CURDIR)/VeterisAuthCore
+AUTH_MBEDTLS ?= $(CURDIR)/mbedtls
 -include $(CURDIR)/Auth/local.mk
 AUTH_KIND ?= $(if $(FINALPACKAGE),release,dev)
 ifneq ($(FINALPACKAGE),)

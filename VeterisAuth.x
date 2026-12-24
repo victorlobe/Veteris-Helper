@@ -10,13 +10,18 @@
 #include "vauth_attest.h"
 #include "vauth_build_config.h"
 
-static const char VAOwnRequest;
+static const char VAOwnRequest, VAHeldExecutor, VAReleased;
+static const double VAHoldTime = 8, VARetryTime = 60, VAEarlyRetryTime = 5, VAReplaceTime = 3600;
 static NSLock *VALock;
 static NSDictionary *VAHeaders;
 static NSDictionary *VACredentials;
 static NSString *VASession;
 static double VAOffset, VAExpires;
 static BOOL VANeedSession, VANeedRegister;
+static NSMutableArray *VAHeld;
+static dispatch_semaphore_t VAWake;
+static double VANextAttempt, VALastAttempt, VALastReplace = -3600;
+static BOOL VARunning, VABusy, VARetryEarly, VANoAnswer;
 static uint8_t VAHash[32];
 static NSString *VAString(unsigned index) {
     char buffer[128]; vauth_build_string(index, buffer);
@@ -97,6 +102,25 @@ static void VASave(NSDictionary *credentials, double offset) {
     if (status != errSecSuccess) NSLog(@"Veteris Auth: keychain save failed (%ld), using memory for this run.", (long)status);
 }
 
+static NSDictionary *VAWithSession(NSDictionary *credentials, NSString *session, double expires, double offset) {
+    NSMutableDictionary *value = [credentials mutableCopy];
+    [value setObject:session forKey:@"session"];
+    [value setObject:[NSNumber numberWithDouble:expires] forKey:@"session_expires"];
+    [value setObject:[NSNumber numberWithDouble:[[NSDate date] timeIntervalSince1970] + offset] forKey:@"session_started"];
+    [value setObject:[NSData dataWithBytes:VAHash length:sizeof(VAHash)] forKey:@"session_hash"];
+    return value;
+}
+static NSString *VASavedSession(NSDictionary *credentials) {
+    id session = [credentials objectForKey:@"session"], hash = [credentials objectForKey:@"session_hash"];
+    id expires = [credentials objectForKey:@"session_expires"], started = [credentials objectForKey:@"session_started"];
+    if (![session isKindOfClass:[NSString class]] || ![session length] || !vauth_valid_session([session UTF8String]) ||
+        ![expires isKindOfClass:[NSNumber class]] || ![started isKindOfClass:[NSNumber class]] ||
+        ![hash isEqual:[NSData dataWithBytes:VAHash length:sizeof(VAHash)]]) return nil;
+    double now = [[NSDate date] timeIntervalSince1970] + [[credentials objectForKey:@"offset"] doubleValue];
+    if (now < [started doubleValue] || now >= [expires doubleValue] - 60) return nil;
+    return session;
+}
+
 static BOOL VASign(BBHTTPRequest *request, NSDictionary *credentials, NSString *session, double offset) {
     if (!VAValidCredentials(credentials) || !session) return NO;
     NSString *version = VAHeader([request headers], @"X-Veteris-Version");
@@ -167,7 +191,7 @@ static NSDictionary *VASend(NSString *route, NSDictionary *form, NSDictionary *h
     // no NSObject subclasses, iOS 5 can't load the dylib then
     NSCondition *condition = [NSCondition new];
     __block NSDictionary *replyValue = nil;
-    __block BOOL replyDone = NO;
+    __block BOOL replyDone = NO, answered = NO;
     [request setFinishBlock:^(BBHTTPRequest *finished) {
         NSDictionary *value = nil;
         @try {
@@ -178,7 +202,7 @@ static NSDictionary *VASend(NSString *route, NSDictionary *form, NSDictionary *h
                 if ([plist isKindOfClass:[NSDictionary class]]) value = plist;
             }
         } @catch (NSException *exception) { value = nil; }
-        [condition lock]; replyValue = value; replyDone = YES; [condition signal]; [condition unlock];
+        [condition lock]; replyValue = value; answered = [[finished response] code] != 0; replyDone = YES; [condition signal]; [condition unlock];
     }];
     if (![(BBHTTPExecutor *)[NSClassFromString(@"BBHTTPExecutor") sharedExecutor] executeRequest:request]) return nil;
     double deadline = VAClock() + 25;
@@ -187,6 +211,7 @@ static NSDictionary *VASend(NSString *route, NSDictionary *form, NSDictionary *h
         [condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:1]];
     NSDictionary *value = replyValue;
     BOOL done = replyDone;
+    VANoAnswer = !answered;
     [condition unlock];
     if (!done) [request cancel];
     return value;
@@ -248,57 +273,102 @@ static NSDictionary *VARegister(NSDictionary *headers, double *offset) {
     return nil;
 }
 
+static void VAExecuteHeld(BBHTTPRequest *request) {
+    BBHTTPExecutor *executor = objc_getAssociatedObject(request, &VAHeldExecutor);
+    objc_setAssociatedObject(request, &VAHeldExecutor, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(request, &VAReleased, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @try { [executor executeRequest:request]; }
+    @catch (NSException *exception) { NSLog(@"Veteris Auth: held request failed."); }
+    objc_setAssociatedObject(request, &VAReleased, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void VAReleaseHeld(void) {
+    [VALock lock];
+    NSArray *requests = [VAHeld copy];
+    [VAHeld removeAllObjects];
+    [VALock unlock];
+    for (BBHTTPRequest *request in requests) VAExecuteHeld(request);
+}
+static BOOL VAReplaceDue(void) {
+    return VANeedRegister && VAClock() - VALastReplace >= VAReplaceTime;
+}
+
+static BOOL VAAttempt(NSDictionary *headers, NSDictionary *credentials, double offset) {
+    if (!credentials) {
+        credentials = VARegister(headers, &offset);
+        if (!credentials) return NO;
+        VASave(credentials, offset);
+        [VALock lock]; VACredentials = credentials; VAOffset = offset; [VALock unlock];
+    }
+    NSDictionary *challenge = VASend(@"challenge", nil, headers, nil, 0);
+    if (!VATime([challenge objectForKey:@"server_time"], &offset)) return NO;
+    NSMutableDictionary *form = VAAttestation(challenge, [credentials objectForKey:@"key_id"], headers);
+    if (!form) return NO;
+    NSDictionary *response = VASend(@"session", form, headers, credentials, offset);
+    id session = [response objectForKey:@"session"], expires = [response objectForKey:@"expires"];
+    if (![session isKindOfClass:[NSString class]] || ![session length] || !vauth_valid_session([session UTF8String]) ||
+        ![expires isKindOfClass:[NSNumber class]] || !VATime([response objectForKey:@"server_time"], &offset) ||
+        !isfinite([expires doubleValue]) || [expires doubleValue] <= [[NSDate date] timeIntervalSince1970] + offset) return NO;
+    credentials = VAWithSession(credentials, session, [expires doubleValue], offset);
+    [VALock lock]; VACredentials = credentials; VASession = session; VAExpires = [expires doubleValue]; VAOffset = offset;
+    VANeedSession = NO; [VALock unlock];
+    VASave(credentials, offset);
+    NSLog(@"Veteris Auth: session ready.");
+    return YES;
+}
+
 static void VAWorkerRun(void) {
     @autoreleasepool {
         @try {
             if (vauth_macho_text_hash(_dyld_get_image_header(0), _dyld_get_image_vmaddr_slide(0), VAHash) != VAUTH_OK) return;
             NSDictionary *saved = VALoad();
-            [VALock lock]; VACredentials = saved; VAOffset = [[saved objectForKey:@"offset"] doubleValue]; [VALock unlock];
-            double nextAttempt = 0, lastRegisterDirective = -3600, lastSave = 0;
+            NSString *savedSession = VASavedSession(saved);
+            [VALock lock];
+            VACredentials = saved; VAOffset = [[saved objectForKey:@"offset"] doubleValue];
+            if (savedSession) {
+                VASession = savedSession; VAExpires = [[saved objectForKey:@"session_expires"] doubleValue];
+                VANeedSession = YES;
+            }
+            [VALock unlock];
+            if (savedSession) VAReleaseHeld();
+            double lastSave = 0;
             for (;;) {
                 @autoreleasepool {
-                    [NSThread sleepForTimeInterval:1];
+                    dispatch_semaphore_wait(VAWake, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
                     [VALock lock];
                     NSDictionary *headers = VAHeaders, *credentials = VACredentials;
                     double offset = VAOffset;
-                    BOOL replace = VANeedRegister && VAClock() - lastRegisterDirective >= 3600;
+                    BOOL replace = headers && VAReplaceDue();
                     BOOL renew = VANeedSession || !VASession || VAExpires <= [[NSDate date] timeIntervalSince1970] + offset + 60;
                     [VALock unlock];
                     if (!headers) continue;
                     if (replace) {
-                        lastRegisterDirective = VAClock();
                         SecItemDelete((__bridge CFDictionaryRef)VAKeychainQuery());
-                        [VALock lock]; VACredentials = nil; VASession = nil; VANeedRegister = NO; [VALock unlock];
+                        [VALock lock]; VACredentials = nil; VASession = nil; VANeedRegister = NO;
+                        VALastReplace = VAClock(); VANextAttempt = 0; [VALock unlock];
                         credentials = nil; renew = YES;
-                        nextAttempt = 0;
                     }
-                    if (VAClock() < nextAttempt) continue;
+                    [VALock lock];
+                    BOOL due = VAClock() >= VANextAttempt;
+                    if (due && (renew || !credentials)) {
+                        VABusy = YES; VARetryEarly = NO;
+                        VALastAttempt = VAClock(); VANextAttempt = VALastAttempt + VARetryTime;
+                    }
+                    [VALock unlock];
+                    if (!due) continue;
                     if (!renew && credentials) {
                         if (VAClock() - lastSave > 60) { VASave(credentials, offset); lastSave = VAClock(); }
                         continue;
                     }
-                    nextAttempt = VAClock() + 60;
-                    @try {
-                        if (!credentials) {
-                            credentials = VARegister(headers, &offset);
-                            if (!credentials) continue;
-                            VASave(credentials, offset);
-                            [VALock lock]; VACredentials = credentials; VAOffset = offset; [VALock unlock];
-                        }
-                        NSDictionary *challenge = VASend(@"challenge", nil, headers, nil, 0);
-                        if (!VATime([challenge objectForKey:@"server_time"], &offset)) continue;
-                        NSMutableDictionary *form = VAAttestation(challenge, [credentials objectForKey:@"key_id"], headers);
-                        if (!form) continue;
-                        NSDictionary *response = VASend(@"session", form, headers, credentials, offset);
-                        id session = [response objectForKey:@"session"], expires = [response objectForKey:@"expires"];
-                        if (![session isKindOfClass:[NSString class]] || ![session length] || !vauth_valid_session([session UTF8String]) ||
-                            ![expires isKindOfClass:[NSNumber class]] || !VATime([response objectForKey:@"server_time"], &offset) ||
-                            !isfinite([expires doubleValue]) || [expires doubleValue] <= [[NSDate date] timeIntervalSince1970] + offset) continue;
-                        [VALock lock]; VASession = session; VAExpires = [expires doubleValue]; VAOffset = offset;
-                        VANeedSession = NO; [VALock unlock];
-                        VASave(credentials, offset); lastSave = VAClock();
-                        NSLog(@"Veteris Auth: session ready.");
-                    } @catch (NSException *exception) { NSLog(@"Veteris Auth: background operation failed, retrying later."); }
+                    BOOL ready = NO;
+                    VANoAnswer = NO;
+                    @try { ready = VAAttempt(headers, credentials, offset); }
+                    @catch (NSException *exception) { NSLog(@"Veteris Auth: background operation failed, retrying later."); }
+                    if (ready) lastSave = VAClock();
+                    [VALock lock];
+                    VABusy = NO; VARetryEarly = !ready && VANoAnswer;
+                    BOOL again = !ready && VAReplaceDue();
+                    [VALock unlock];
+                    if (!again) VAReleaseHeld();
                 }
             }
         } @catch (NSException *exception) { NSLog(@"Veteris Auth: initialization failed, requests remain unsigned."); }
@@ -307,6 +377,8 @@ static void VAWorkerRun(void) {
 static void *VAWorkerThread(void *unused) {
     (void)unused;
     VAWorkerRun();
+    [VALock lock]; VARunning = NO; [VALock unlock];
+    VAReleaseHeld();
     return NULL;
 }
 
@@ -334,6 +406,47 @@ static void VAPrepareRequest(BBHTTPRequest *request) {
     } @catch (NSException *exception) { @try { if (target) VAClearAuth(request); } @catch (NSException *ignored) {} }
 }
 
+static BOOL VANeedsSignature(BBHTTPRequest *request) {
+    NSString *path = [[request url] path];
+    NSRange api = [path rangeOfString:@"/1.1/"];
+    if (api.location == NSNotFound) return NO;
+    NSString *route = [path substringFromIndex:NSMaxRange(api)];
+    if ([route hasPrefix:@"auth/"]) return NO;
+    return ![[NSArray arrayWithObjects:@"news", @"health", @"client/updates", @"client/alerts", @"client/config",
+              @"client/badges", @"crash", @"analytics/download", nil] containsObject:route];
+}
+static BOOL VAHold(BBHTTPRequest *request, BBHTTPExecutor *executor) {
+    BOOL held = NO, ready = NO;
+    @try {
+        if (objc_getAssociatedObject(request, &VAOwnRequest) || objc_getAssociatedObject(request, &VAReleased) ||
+            !VATarget(request) || VAHeader([request headers], VAString(VAS_SIGNATURE)) || !VANeedsSignature(request)) return NO;
+        if (![VALock lockBeforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]]) return NO;
+        @try {
+            double now = VAClock();
+            ready = VASession && !VANeedRegister && VAExpires > [[NSDate date] timeIntervalSince1970] + VAOffset;
+            if (!ready && VARunning && VAHeaders && (!VANeedRegister || VAReplaceDue())) {
+                if (VARetryEarly && now - VALastAttempt >= VAEarlyRetryTime) VANextAttempt = 0;
+                if (VABusy || VANeedRegister || now >= VANextAttempt) {
+                    objc_setAssociatedObject(request, &VAHeldExecutor, executor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    if ([VAHeld indexOfObjectIdenticalTo:request] == NSNotFound) [VAHeld addObject:request];
+                    held = YES;
+                }
+            }
+        } @finally { [VALock unlock]; }
+    } @catch (NSException *exception) { return held; }
+    if (ready) VAPrepareRequest(request);
+    if (!held) return NO;
+    dispatch_semaphore_signal(VAWake);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(VAHoldTime * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
+        [VALock lock];
+        NSUInteger index = [VAHeld indexOfObjectIdenticalTo:request];
+        if (index != NSNotFound) [VAHeld removeObjectAtIndex:index];
+        [VALock unlock];
+        if (index != NSNotFound) VAExecuteHeld(request);
+    });
+    return YES;
+}
+
 static void VAObserveResponse(BBHTTPRequest *request, NSDictionary *headers) {
     @try {
         // cached answers carry an old server time
@@ -350,7 +463,10 @@ static void VAObserveResponse(BBHTTPRequest *request, NSDictionary *headers) {
                 NSString *state = VAHeader(headers, VAString(VAS_AUTH_STATE));
                 NSString *keyID = VAHeader([request headers], VAString(VAS_KEY_ID));
                 if (keyID && [keyID isEqual:[VACredentials objectForKey:@"key_id"]]) {
-                    if ([state isEqualToString:@"session"]) VANeedSession = YES;
+                    if ([state isEqualToString:@"session"]) {
+                        VANeedSession = YES;
+                        if ([VAHeader([request headers], VAString(VAS_SESSION)) isEqual:VASession]) VASession = nil;
+                    }
                     if ([state isEqualToString:@"reregister"]) { VANeedRegister = YES; VASession = nil; }
                 }
             } @finally { [VALock unlock]; }
@@ -363,6 +479,7 @@ static void VAObserveResponse(BBHTTPRequest *request, NSDictionary *headers) {
 %hook BBHTTPExecutor
 - (BOOL)executeRequest:(BBHTTPRequest *)request {
     VAPrepareRequest(request);
+    if (VAHold(request, self)) return YES;
     return %orig(request);
 }
 %end
@@ -386,13 +503,18 @@ static void VAObserveResponse(BBHTTPRequest *request, NSDictionary *headers) {
             if (!request || !executor || ![request instancesRespondToSelector:@selector(initialResponseReceived:headers:)] ||
                 ![executor instancesRespondToSelector:@selector(executeRequest:)]) return;
             VALock = [NSLock new];
+            VAHeld = [NSMutableArray new];
+            VAWake = dispatch_semaphore_create(0);
+            VARunning = YES;
             %init(VeterisAuthentication);
             pthread_t thread;
             pthread_attr_t attributes;
             pthread_attr_init(&attributes);
             pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-            if (pthread_create(&thread, &attributes, VAWorkerThread, NULL) != 0)
+            if (pthread_create(&thread, &attributes, VAWorkerThread, NULL) != 0) {
+                VARunning = NO;
                 NSLog(@"Veteris Auth: initialization failed, requests remain unsigned.");
+            }
             pthread_attr_destroy(&attributes);
         } @catch (NSException *exception) {}
     }
