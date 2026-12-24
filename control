@@ -8,7 +8,7 @@ Depiction: http://repo.victorlobe.me/depictions/depiction.html?id=com.victorlobe
 Maintainer: Victor
 Author: Victor
 Section: Utilities
-Icon: file:///Library/Application%20Support/com.victorlobe.veterishelper/icon.png
+Icon: file:///Library/Application%20Support/com.victorlobe.veterishelper/icon@2x.png
 Depends: mobilesubstrate (>= 0.9.5000)
 Conflicts: com.ixmoe.1pwn.Veteris, moe.yzu.veterishelper
 Replaces: com.ixmoe.1pwn.Veteris, moe.yzu.veterishelper
